@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# termcode: Your terminal and VS Code in the browser.
+# Runs ttyd and code-server on localhost.
+# Compatible with macOS's built-in bash 3.2.
+set -euo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/termcode"
+LOG_DIR="$HOME/Library/Logs/termcode"
+ALL_SERVICES="terminal vscode"
+START_TIMEOUT=15 # seconds to wait for a service to start listening
+STOP_TIMEOUT=5   # seconds to wait before force-killing
+VERSION=1.0.0
+
+# Browser fonts are tried in order, per character: text comes from the first
+# installed font, prompt icons fall back to the Nerd Font symbols.
+TERMINAL_FONT="${TERMCODE_FONT:-JetBrainsMono Nerd Font, MesloLGS Nerd Font, Menlo, Symbols Nerd Font Mono, monospace}"
+TERMINAL_FONT_SIZE="${TERMCODE_FONT_SIZE:-14}"
+
+usage() {
+  cat <<EOF
+termcode: Your terminal and VS Code in the browser.
+
+Usage: termcode [COMMAND] [SERVICE...] [OPTIONS] [DIR]
+
+Commands:
+  start     Start services in the background (default)
+  stop      Stop services
+  restart   Stop, then start (keeps each service's port)
+  status    Show what is running
+  logs      Follow the services' log files
+
+Services:   terminal | vscode | all   (default: all)
+
+Options:
+  -p, --port PORT     Port to use (only with a single service)
+  -f, --foreground    Run in the foreground (start, single service only)
+  -h, --help          Show this help
+
+DIR sets the terminal's working directory and the folder VS Code opens
+(default: terminal starts in the current directory, VS Code reopens its last folder).
+
+Environment:
+  TERMCODE_TERMINAL_PORT  default 7681
+  TERMCODE_VSCODE_PORT    default 8585
+  TERMCODE_FONT           CSS font list for the terminal
+  TERMCODE_FONT_SIZE      default 14
+
+Both services listen on localhost only.
+
+Examples:
+  termcode                          # start both
+  termcode start vscode ~/my-repos  # VS Code opened on ~/my-repos
+  termcode start terminal -p 9000   # terminal on port 9000
+  termcode start terminal -f        # terminal in the foreground (Ctrl+C to stop)
+  termcode logs vscode
+EOF
+}
+
+die() { echo "❌ $*" >&2; exit 1; }
+
+# ---- Service definitions --------------------------------------------------
+
+svc_label() { case $1 in terminal) echo "Web Terminal" ;; vscode) echo "VS Code" ;; esac; }
+svc_bin()   { case $1 in terminal) echo ttyd ;; vscode) echo code-server ;; esac; }
+svc_default_port() {
+  case $1 in
+    terminal) echo "${TERMCODE_TERMINAL_PORT:-7681}" ;;
+    vscode)   echo "${TERMCODE_VSCODE_PORT:-8585}" ;;
+  esac
+}
+
+# Sets CMD to the launch command for service $1 on port $2, with optional dir $3.
+svc_cmd() {
+  local port=$2 dir=${3:-}
+  case $1 in
+    terminal)
+      # --interface lo0: localhost only (macOS loopback).
+      # --check-origin:  refuse WebSocket connections from other sites.
+      CMD=(ttyd --writable --interface lo0 --check-origin --port "$port"
+           --cwd "${dir:-$PWD}"
+           --client-option "fontFamily=$TERMINAL_FONT"
+           --client-option "fontSize=$TERMINAL_FONT_SIZE"
+           --client-option titleFixed=Terminal
+           "${SHELL:-zsh}")
+      ;;
+    vscode)
+      CMD=(code-server --bind-addr "127.0.0.1:$port" --auth none
+           --app-name "VS Code"
+           --disable-telemetry --disable-update-check)
+      if [[ -n $dir ]]; then CMD+=("$dir"); fi
+      ;;
+  esac
+}
+
+# ---- Helpers ---------------------------------------------------------------
+
+listening() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
+
+has_nerd_font() {
+  local f
+  for f in ~/Library/Fonts/*Nerd* /Library/Fonts/*Nerd*; do
+    [[ -e $f ]] && return 0
+  done
+  return 1
+}
+
+port_owner() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {print $1 " (PID " $2 ")"}'
+}
+
+# Loads PID and PORT for service $1 from its state file.
+# Returns 1 (and clears stale state) if the service is not running.
+read_state() {
+  PID="" PORT=""
+  local f="$STATE_DIR/$1.pid" cmdline
+  [[ -f $f ]] || return 1
+  read -r PID PORT <"$f" || true
+  if [[ -n $PID ]] && kill -0 "$PID" 2>/dev/null; then
+    cmdline=$(ps -p "$PID" -o command= 2>/dev/null || true)
+    # Guard against PID reuse: the process must still be ours.
+    if [[ $cmdline == *"$(svc_bin "$1")"* ]]; then return 0; fi
+  fi
+  rm -f "$f"
+  PID="" PORT=""
+  return 1
+}
+
+# ---- Commands ----------------------------------------------------------------
+
+start_svc() {
+  local svc=$1 port=$2 dir=$3 fg=$4
+  local label bin log pidfile pid i
+  label=$(svc_label "$svc")
+  bin=$(svc_bin "$svc")
+  log="$LOG_DIR/$svc.log"
+  pidfile="$STATE_DIR/$svc.pid"
+
+  if read_state "$svc"; then
+    echo "✅ $label already running on http://localhost:$PORT (PID $PID)"
+    return 0
+  fi
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "❌ $label: $bin is not installed. Install with: brew install $bin" >&2
+    return 1
+  fi
+  if listening "$port"; then
+    echo "❌ $label: port $port is already in use by $(port_owner "$port")" >&2
+    echo "   Try: termcode start $svc -p <other-port>" >&2
+    return 1
+  fi
+
+  if [[ $svc == terminal ]] && ! has_nerd_font; then
+    echo "💡 No Nerd Font found: prompt icons will show as empty boxes." >&2
+    echo "   Fix: brew install --cask font-symbols-only-nerd-font" >&2
+  fi
+
+  svc_cmd "$svc" "$port" "$dir"
+
+  if [[ $fg == true ]]; then
+    echo "🚀 $label on http://localhost:$port (Ctrl+C to stop)"
+    exec "${CMD[@]}"
+  fi
+
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
+  nohup "${CMD[@]}" >"$log" 2>&1 &
+  pid=$!
+  echo "$pid $port" >"$pidfile"
+
+  # Report success only once the port is actually listening.
+  for ((i = 0; i < START_TIMEOUT * 4; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$pidfile"
+      echo "❌ $label failed to start. Last log lines ($log):" >&2
+      tail -n 5 "$log" | sed 's/^/   /' >&2
+      return 1
+    fi
+    if listening "$port"; then
+      echo "✅ $label: http://localhost:$port (PID $pid)"
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "⚠️  $label started (PID $pid) but is not listening on $port after ${START_TIMEOUT}s." >&2
+  echo "   Check: termcode logs $svc" >&2
+  return 1
+}
+
+stop_svc() {
+  local svc=$1 label i
+  label=$(svc_label "$svc")
+  if ! read_state "$svc"; then
+    echo "ℹ️  $label: not running"
+    return 0
+  fi
+  kill "$PID" 2>/dev/null || true
+  for ((i = 0; i < STOP_TIMEOUT * 4; i++)); do
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.25
+  done
+  if kill -0 "$PID" 2>/dev/null; then
+    echo "⚠️  $label did not exit after ${STOP_TIMEOUT}s; force-killing"
+    kill -9 "$PID" 2>/dev/null || true
+  fi
+  rm -f "$STATE_DIR/$svc.pid"
+  echo "🛑 $label stopped"
+}
+
+status_svc() {
+  local svc=$1 label port
+  label=$(svc_label "$svc")
+  if read_state "$svc"; then
+    if listening "$PORT"; then
+      echo "✅ $label: http://localhost:$PORT (PID $PID)"
+    else
+      echo "⚠️  $label: process $PID is alive but not listening on port $PORT"
+    fi
+  else
+    echo "❌ $label: not running"
+    port=$(svc_default_port "$svc")
+    if listening "$port"; then
+      echo "   (port $port is in use by $(port_owner "$port"), started outside termcode?)"
+    fi
+  fi
+}
+
+logs_cmd() {
+  local svc files=()
+  for svc in $TARGETS; do
+    if [[ -f $LOG_DIR/$svc.log ]]; then files+=("$LOG_DIR/$svc.log"); fi
+  done
+  [[ ${#files[@]} -gt 0 ]] || die "No logs yet in $LOG_DIR"
+  exec tail -n 50 -F "${files[@]}"
+}
+
+# ---- Argument parsing --------------------------------------------------------
+
+COMMAND=${1:-start}
+case $COMMAND in
+  start | stop | restart | status | logs) shift ;;
+  -h | --help | help) usage; exit 0 ;;
+  -v | --version | version) echo "termcode $VERSION"; exit 0 ;;
+  -*) COMMAND=start ;; # e.g. "termcode -p 9000 terminal" means start
+  *) die "Unknown command: $COMMAND (see termcode --help)" ;;
+esac
+
+TARGETS="" PORT_OPT="" DIR="" FG=false
+
+add_target() {
+  case " $TARGETS " in *" $1 "*) ;; *) TARGETS="${TARGETS:+$TARGETS }$1" ;; esac
+}
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -p | --port)
+      [[ $# -ge 2 && $2 =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 ]] ||
+        die "--port needs a number between 1 and 65535"
+      PORT_OPT=$2
+      shift 2
+      ;;
+    -f | --foreground) FG=true; shift ;;
+    -h | --help) usage; exit 0 ;;
+    terminal | term) add_target terminal; shift ;;
+    vscode | code) add_target vscode; shift ;;
+    all) TARGETS=$ALL_SERVICES; shift ;;
+    -*) die "Unknown option: $1 (see termcode --help)" ;;
+    *)
+      [[ -d $1 ]] || die "Not a service or directory: $1"
+      DIR=$(cd "$1" && pwd)
+      shift
+      ;;
+  esac
+done
+
+TARGETS=${TARGETS:-$ALL_SERVICES}
+set -- $TARGETS
+TARGET_COUNT=$#
+
+if [[ -n $PORT_OPT && $TARGET_COUNT -ne 1 ]]; then
+  die "--port needs exactly one service, e.g.: termcode start terminal -p $PORT_OPT"
+fi
+if [[ $FG == true && ($COMMAND != start || $TARGET_COUNT -ne 1) ]]; then
+  die "--foreground works only with 'start' and one service"
+fi
+
+# ---- Main --------------------------------------------------------------------
+
+rc=0
+case $COMMAND in
+  start)
+    for svc in $TARGETS; do
+      start_svc "$svc" "${PORT_OPT:-$(svc_default_port "$svc")}" "$DIR" "$FG" || rc=1
+    done
+    ;;
+  stop)
+    for svc in $TARGETS; do stop_svc "$svc" || rc=1; done
+    ;;
+  restart)
+    for svc in $TARGETS; do
+      port=$PORT_OPT
+      if [[ -z $port ]] && read_state "$svc"; then port=$PORT; fi
+      stop_svc "$svc" || rc=1
+      start_svc "$svc" "${port:-$(svc_default_port "$svc")}" "$DIR" false || rc=1
+    done
+    ;;
+  status)
+    for svc in $TARGETS; do status_svc "$svc"; done
+    ;;
+  logs)
+    logs_cmd
+    ;;
+esac
+exit $rc
