@@ -1,8 +1,8 @@
 class Termcode < Formula
   desc "Your terminal and VS Code in the browser"
   homepage "https://github.com/git-jfontanel/homebrew-termcode"
-  url "https://github.com/git-jfontanel/homebrew-termcode/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "ce4dd82e08d46281df964c5ddd02752376b18db8189edb361511acad2fbf6a86"
+  url "https://github.com/git-jfontanel/homebrew-termcode/archive/refs/tags/v1.1.0.tar.gz"
+  sha256 "e64e3de4705ec56ecabf5ba27b6ff2d1e2e92c4e1fb310cd6f65ad263d77b8e0"
   license "MIT"
   head "https://github.com/git-jfontanel/homebrew-termcode.git", branch: "main"
 
