@@ -17,10 +17,9 @@ reach them.
 
 ```sh
 brew install git-jfontanel/termcode/termcode
-brew install --cask font-symbols-only-nerd-font   # prompt icons, see below
 ```
 
-This also installs `ttyd` and `code-server`. Update with `brew upgrade termcode`.
+This also installs `ttyd`, `code-server` and the Nerd Font icons for your prompt. Update with `brew upgrade termcode`.
 
 ## Usage
 
@@ -48,33 +47,22 @@ Run `termcode --help` for every option. Logs are kept in `~/Library/Logs/termcod
   services keep running.
 - Zoom in with ⌘+ before you share, so the text is readable for the audience.
 
-## Prompt icons show as empty boxes
+## Prompt icons (oh-my-posh, starship, powerlevel10k)
 
-Terminals like Ghostty have Nerd Font icons built in. Browsers don't: they can
-only use fonts installed on your Mac. Install the icon-only font:
+They work out of the box. termcode sends the Nerd Font icon font to the
+browser together with the terminal page, so nothing has to be installed in
+the browser or activated in macOS, and it works the same in every browser.
 
-```sh
-brew install --cask font-symbols-only-nerd-font
-```
-
-Then reload the terminal tab. Your text font stays the same: the terminal
-falls back to the symbols font only for icons. `termcode` warns you on start if
-no Nerd Font is installed.
-
-To use a different font, set the font list in your `~/.zshrc` and keep the symbols font in it:
+To change the text font or size, set these in your `~/.zshrc`:
 
 ```sh
-export TERMCODE_FONT="Fira Code, Symbols Nerd Font Mono, monospace"
+export TERMCODE_FONT="Fira Code, Menlo, monospace"
 export TERMCODE_FONT_SIZE=16
 ```
 
-**VS Code's built-in terminal** has its own setting, separate from desktop VS
-Code. In code-server open Settings, search for `terminal.integrated.fontFamily`
-and set it to:
-
-```
-Menlo, 'Symbols Nerd Font Mono'
-```
+**VS Code's built-in terminal** only sees fonts installed on your Mac. If you
+want icons there too, install a Nerd Font and set
+`terminal.integrated.fontFamily` in code-server's Settings.
 
 ## Security
 
@@ -105,6 +93,3 @@ This repo is both the tool and its Homebrew tap (taps must be named `homebrew-*`
 4. Update `url` and `sha256` in `Formula/termcode.rb` and push to `main`.
 
 To test unreleased changes: `brew install --HEAD git-jfontanel/termcode/termcode`.
-
-> Homebrew formulas can't depend on casks, so the font is a separate install
-> step (shown in `brew info termcode`).

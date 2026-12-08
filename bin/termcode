@@ -9,12 +9,17 @@ LOG_DIR="$HOME/Library/Logs/termcode"
 ALL_SERVICES="terminal vscode"
 START_TIMEOUT=15 # seconds to wait for a service to start listening
 STOP_TIMEOUT=5   # seconds to wait before force-killing
-VERSION=1.0.0
+VERSION=1.1.0
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
-# Browser fonts are tried in order, per character: text comes from the first
-# installed font, prompt icons fall back to the Nerd Font symbols.
-TERMINAL_FONT="${TERMCODE_FONT:-JetBrainsMono Nerd Font, MesloLGS Nerd Font, Menlo, Symbols Nerd Font Mono, monospace}"
+# Text uses the first of these fonts that is installed. Prompt icons come from
+# the Nerd Font symbols that termcode sends to the browser itself (see
+# ttyd_index), so nothing has to be installed in the browser or activated by macOS.
+TERMINAL_FONT="${TERMCODE_FONT:-JetBrainsMono Nerd Font, MesloLGS Nerd Font, Menlo, monospace}"
 TERMINAL_FONT_SIZE="${TERMCODE_FONT_SIZE:-14}"
+ICON_FONT_FAMILY=termcode-icons
+ICON_FONT_FILE=SymbolsNerdFontMono-Regular.ttf
+TTYD_INDEX=""
 
 usage() {
   cat <<EOF
@@ -44,6 +49,8 @@ Environment:
   TERMCODE_VSCODE_PORT    default 8585
   TERMCODE_FONT           CSS font list for the terminal
   TERMCODE_FONT_SIZE      default 14
+  TERMCODE_ICON_FONT      path to a $ICON_FONT_FILE for prompt icons
+                          (Homebrew installs one; set this only to override)
 
 Both services listen on localhost only.
 
@@ -78,10 +85,15 @@ svc_cmd() {
       # --check-origin:  refuse WebSocket connections from other sites.
       CMD=(ttyd --writable --interface lo0 --check-origin --port "$port"
            --cwd "${dir:-$PWD}"
-           --client-option "fontFamily=$TERMINAL_FONT"
            --client-option "fontSize=$TERMINAL_FONT_SIZE"
-           --client-option titleFixed=Terminal
-           "${SHELL:-zsh}")
+           --client-option titleFixed=Terminal)
+      if [[ -n $TTYD_INDEX ]]; then
+        CMD+=(--index "$TTYD_INDEX"
+              --client-option "fontFamily=$TERMINAL_FONT, $ICON_FONT_FAMILY")
+      else
+        CMD+=(--client-option "fontFamily=$TERMINAL_FONT, Symbols Nerd Font Mono")
+      fi
+      CMD+=("${SHELL:-zsh}")
       ;;
     vscode)
       CMD=(code-server --bind-addr "127.0.0.1:$port" --auth none
@@ -96,12 +108,76 @@ svc_cmd() {
 
 listening() { lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1; }
 
-has_nerd_font() {
+# Prints the path of the Nerd Font symbols file. Homebrew installs it into
+# share/termcode; an installed copy or TERMCODE_ICON_FONT also works.
+find_icon_font() {
   local f
-  for f in ~/Library/Fonts/*Nerd* /Library/Fonts/*Nerd*; do
-    [[ -e $f ]] && return 0
+  for f in "${TERMCODE_ICON_FONT:-}" \
+    "$SCRIPT_DIR/../share/termcode/$ICON_FONT_FILE" \
+    "$HOME/Library/Fonts/$ICON_FONT_FILE" \
+    "/Library/Fonts/$ICON_FONT_FILE"; do
+    if [[ -n $f && -f $f ]]; then echo "$f"; return 0; fi
   done
   return 1
+}
+
+# Prints the path of a ttyd page with the icon font embedded, building it if
+# needed. ttyd's built-in page is fetched from a throwaway ttyd on a Unix
+# socket, then changed so that:
+#   1. the icon font is declared as a web font (a data: URL, no extra request);
+#   2. the terminal app starts only once that font has loaded, so the icons
+#      are right on the first draw.
+# Returns 1 if the font is missing or ttyd's page has an unexpected shape.
+ttyd_index() {
+  local font key tmp pid i m
+  local cache="$STATE_DIR/ttyd-index.html" keyfile="$STATE_DIR/ttyd-index.key"
+  font=$(find_icon_font) || return 1
+  key="$VERSION|$(ttyd --version 2>&1)|$font|$(stat -f %m "$font")"
+  if [[ -s $cache && -f $keyfile && $(cat "$keyfile") == "$key" ]]; then
+    echo "$cache"
+    return 0
+  fi
+
+  mkdir -p "$STATE_DIR"
+  tmp=${TMPDIR:-/tmp}
+  tmp=$(mktemp -d "${tmp%/}/termcode.XXXXXX")
+  # ttyd treats --interface as a Unix socket only if the path ends in .sock.
+  ttyd --interface "$tmp/ttyd.sock" true >/dev/null 2>&1 &
+  pid=$!
+  for ((i = 0; i < 40; i++)); do
+    [[ -S $tmp/ttyd.sock ]] && break
+    sleep 0.05
+  done
+  curl -s --compressed --unix-socket "$tmp/ttyd.sock" http://localhost/ -o "$tmp/orig.html" || true
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+
+  for m in '<head>' '<script type="text/javascript">' '</body>'; do
+    if ! LC_ALL=C grep -qF -- "$m" "$tmp/orig.html" 2>/dev/null; then
+      rm -rf "$tmp"
+      return 1
+    fi
+  done
+
+  # The font goes on a line of its own (CSS allows line breaks inside url( ))
+  # and is swapped in with sed's "r" command, so ttyd's script, which holds
+  # raw control bytes, is never split or reparsed. LC_ALL=C: treat it as bytes.
+  local nl=$'\n'
+  { printf 'data:font/ttf;base64,'; base64 -i "$font" | tr -d '\n'; echo; } >"$tmp/font.txt" &&
+    LC_ALL=C sed \
+      -e "s|<head>|<head><style>@font-face{font-family:\"$ICON_FONT_FAMILY\";src:url(\\${nl}@@FONT@@\\${nl}) format(\"truetype\")}</style>|" \
+      -e 's|<script type="text/javascript">|<script type="text/plain" id="ttyd-app">|' \
+      -e "s|</body>|<script>document.fonts.load(\"16px $ICON_FONT_FAMILY\",String.fromCharCode(0xf113)).finally(function(){var s=document.createElement(\"script\");s.text=document.getElementById(\"ttyd-app\").text;document.body.appendChild(s)})</script></body>|" \
+      "$tmp/orig.html" >"$tmp/page.html" &&
+    LC_ALL=C sed -e "/^@@FONT@@\$/{" -e "r $tmp/font.txt" -e 'd' -e '}' "$tmp/page.html" >"$cache.tmp" &&
+    LC_ALL=C grep -qF 'id="ttyd-app"' "$cache.tmp" &&
+    ! LC_ALL=C grep -qF '@@FONT@@' "$cache.tmp" ||
+    { rm -rf "$tmp" "$cache.tmp"; return 1; }
+
+  mv "$cache.tmp" "$cache"
+  echo "$key" >"$keyfile"
+  rm -rf "$tmp"
+  echo "$cache"
 }
 
 port_owner() {
@@ -149,9 +225,17 @@ start_svc() {
     return 1
   fi
 
-  if [[ $svc == terminal ]] && ! has_nerd_font; then
-    echo "💡 No Nerd Font found: prompt icons will show as empty boxes." >&2
-    echo "   Fix: brew install --cask font-symbols-only-nerd-font" >&2
+  if [[ $svc == terminal ]]; then
+    if ! TTYD_INDEX=$(ttyd_index); then
+      TTYD_INDEX=""
+      if find_icon_font >/dev/null; then
+        echo "💡 Couldn't add the icon font to ttyd's page ($(ttyd --version 2>&1))." >&2
+        echo "   Prompt icons may show as empty boxes." >&2
+      else
+        echo "💡 Icon font not found: prompt icons will show as empty boxes." >&2
+        echo "   Fix: brew reinstall termcode (or set TERMCODE_ICON_FONT to a $ICON_FONT_FILE)" >&2
+      fi
+    fi
   fi
 
   svc_cmd "$svc" "$port" "$dir"
